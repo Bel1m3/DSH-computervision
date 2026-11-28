@@ -409,10 +409,22 @@ window.__ModuleLoader__.load({
      * 再决定发不发。带 Token 的那条形如 `git push https://x-access-token:…@github.com/…`
      * ——它只在内存里拼、只显示给人照抄，**不进 .git/config**，所以这页要明说别外传。
      */
-    function RepoPushCard({ st, onPublish, onRefreshList }) {
+    function RepoPushCard({ st, onPublish, onRefreshList, onPush, onPublishAndPush }) {
       const r = st.publishResult
       const init = st.repoInit
       const rs = st.repoStatus
+      const form = st.repoForm || {}
+      const hasTokenNow = !!(String(form.token || '').trim())
+      const prog = st.pushProgress
+      const pr = st.pushResult
+      // 推送进行中：有 job 且进度还没 done。用它禁用按钮，避免连点两下发两次推送
+      const pushing = !!(st.pushJob && prog && !prog.done)
+      // 阶段名说人话（与 clone 进度条同一个理由：git/接口的英文不给人看）
+      const PHASE = {
+        queued: '排队中', compare: '正在比对远端', 'empty-repo': '远端还是空仓（首推）',
+        plan: '正在算差异', upload: '正在上传文件', commit: '正在建提交/更新分支', done: '完成',
+      }
+      const pct = prog ? Math.max(1, Math.min(100, prog.percent || 0)) : 0
       // 优先用建仓时现拼的那组（里面有带 Token 的命令），否则用状态里那组不带凭据的。
       // hasToken 必须跟着**实际显示的那一组**走：否则一旦回落到状态里那组，
       // 「最后一条里有你的 Token」这句提醒就挂在一组不带 Token 的命令上，白吓人。
@@ -423,25 +435,78 @@ window.__ModuleLoader__.load({
         h('div', { className: 'k64' }, '③ 发布并推送（学生在 GitHub 上拿到的那一份）'),
         h('div', { className: 'kd1' }, '第一步「发布」插件替你跑：把公共面与教案写进公开仓工作区、'
           + '生成 课程.json 与 公开问答.json。这一步不联网、不花额度。'
-          + '第二步「推送」要用你的凭据，插件里不放任何人的密钥，所以命令给你照抄。'),
+          + '第二步「推送」：在 ② 里填过 Token 的话，插件直接替你推上 GitHub（走 GitHub 接口，'
+          + '不 spawn git、Token 不落盘）；没填 Token 时才需要你照抄下面的命令。'),
         h('div', { className: 'kca' },
-          h('button', { className: 'k42', disabled: st.busy, onClick: () => onPublish('check') }, '先检查会发哪些文件'),
-          h('button', { className: 'k42 k11', disabled: st.busy, onClick: () => onPublish('publish') },
-            st.busy ? '执行中…' : '发布（写公开仓工作区）'),
+          h('button', {
+            className: 'k42 k11', disabled: st.busy || pushing,
+            onClick: () => onPublishAndPush(),
+          }, (st.busy || pushing) ? '执行中…' : '一键发布并推送'),
+          h('button', { className: 'k42', disabled: st.busy || pushing, onClick: () => onPublish('publish') }, '只发布'),
+          h('button', {
+            className: 'k42', disabled: st.busy || pushing || !hasTokenNow,
+            title: hasTokenNow ? '把公开仓工作区推上 GitHub（逐文件验指纹，自动分批）'
+              : '先在 ② 建仓卡里填 Token —— 推送要用你的 GitHub 凭据',
+            onClick: () => onPush(),
+          }, '只推送'),
+          h('button', { className: 'k42', disabled: st.busy || pushing, onClick: () => onPublish('check') }, '先检查会发哪些文件'),
           h('span', { className: 'k54' }),
-          h('button', { className: 'k42', onClick: onRefreshList }, '刷新清单')),
+          h('button', { className: 'k42', disabled: pushing, onClick: onRefreshList }, '刷新清单')),
+        // 推送进行中：进度条 + 已传/总量 + 第几批（与 clone 进度条同一个样式来源）
+        pushing
+          ? h('div', { className: 'kcb', style: { marginTop: '8px' } },
+            h('div', { className: 'kc8' },
+              bdg(pct + '%', 'var(--dsw-alias-bg-layer-1)'),
+              h('span', { className: 'k57' }, PHASE[(prog && prog.phase) || ''] || '正在推送…'),
+              prog && prog.total
+                ? h('span', { className: 'k57' }, (prog.doneCount || 0) + ' / ' + prog.total + ' 个文件')
+                : null,
+              prog && prog.totalBytes
+                ? h('span', { className: 'k57' }, ((prog.bytes || 0) / 1048576).toFixed(1) + ' / '
+                  + (prog.totalBytes / 1048576).toFixed(1) + ' MB')
+                : null,
+              prog && prog.batches ? h('span', { className: 'k57' }, '第 ' + (prog.batch || 1) + ' / ' + prog.batches + ' 批') : null),
+            h('div', {
+              style: {
+                height: '6px', borderRadius: '3px', background: 'var(--dsw-alias-bg-layer-1)',
+                border: '1px solid var(--line)', overflow: 'hidden', marginTop: '6px',
+              },
+            }, h('div', {
+              style: {
+                height: '100%', width: pct + '%',
+                background: 'var(--accent, #2f6feb)', transition: 'width .3s ease',
+              },
+            })),
+            h('div', { className: 'k57' }, '推送期间界面可以继续用，不用等在这里；大小几百兆的仓会分多批推。'))
+          : null,
+        // 推送结果：成功/无变化/失败分别说清（它们是三种不同的结论）
+        pr
+          ? (pr.error
+            ? h('div', { className: 'k57', style: { color: 'var(--dsw-alias-state-error-primary)' } },
+              '推送失败：' + pr.error
+              + (pr.needToken ? '' : '　（token 过期 / 没这个仓的权限 / 网络中断都可能；重试只会补差额）'))
+            : (pr.unchanged
+              ? h('div', { className: 'k57' }, '远端已经是最新的，没有需要推的内容。')
+              : h('div', { className: 'k57', style: { color: 'var(--dsw-alias-state-success-primary)' } },
+                '已推送到 GitHub：' + (pr.pushed != null ? pr.pushed + ' 个文件' : '完成')
+                + (pr.deleted ? '，删除 ' + pr.deleted + ' 个' : '')
+                + (pr.batches > 1 ? '，分 ' + pr.batches + ' 批' : '')
+                + (pr.head ? '　HEAD ' + String(pr.head).slice(0, 7) : '')
+                + '　—— 学生下次拉取就能拿到（「④ 版本」卡里可以核对）')))
+          : null,
         r ? h('div', null,
           h('div', { className: 'k64' }, r.ok ? ('发布工具执行成功（' + r.mode + '）')
             : ('发布工具失败：' + (r.error || ('exit ' + r.exit)))),
           r.output ? h('pre', { className: 'k63', style: { maxHeight: '260px', overflow: 'auto' } }, r.output) : null) : null,
+        // 没填 Token 时，手动命令是**唯一**出路 —— 必须常驻且能直接抄
         next.length ? h('div', null,
-          h('div', { className: 'k64' }, '推送（照抄这几条）'),
+          h('div', { className: 'k64' }, hasTokenNow ? '如果你更愿意自己敲（可选）：' : '没填 Token 时，推送照抄这几条'),
           hasToken ? h('div', { className: 'k57' }, '⚠ 最后一条里有你的 Token：只在这台机器上敲，'
             + '别复制到聊天、文档或截图里。它没有被写进 .git/config（写进去会跟着仓库被复制走）。') : null,
           h('pre', { className: 'k39', style: { maxHeight: '220px', overflow: 'auto' } }, next.join('\n')),
           h('div', { className: 'k57' }, '推送失败多半是凭据或网络的问题，不是插件的问题：'
             + 'Token 过期、没有这个仓的权限、或者没有网。')) : null,
-        h('div', { className: 'k57' }, '学生在面板「公开问答」里能看到新增的问题与总结；'
+        h('div', { className: 'k57' }, '推送成功后学生的「公开问答」里能看到新增的问题与总结；'
           + '他们的客户端下次拉取仓库时同步。'))
     }
 
@@ -793,7 +858,7 @@ window.__ModuleLoader__.load({
      *
      * 每一块各自套一个错误边界：一块崩了不该让整页红屏（学生端踩过这个坑）。
      */
-    function Publish({ st, set, onRefresh, onPublish, onPlan, onRepoStatus, onRepoInit, onLoadVersion, onCompareVersion, onLoadMaterials, onSyncStatus, onCopyCmd, onBulk, onPullInbox }) {
+    function Publish({ st, set, onRefresh, onPublish, onPlan, onRepoStatus, onRepoInit, onLoadVersion, onCompareVersion, onLoadMaterials, onSyncStatus, onCopyCmd, onBulk, onPullInbox, onPush, onPublishAndPush }) {
       const s = st.staged
       return h('div', { className: 'k46' },
         h('div', { className: 'k64' }, '归档与发布'),
@@ -802,7 +867,7 @@ window.__ModuleLoader__.load({
         // ⚠️ 两个刷新 callback 名字必须分开：一个是「重读仓库状态」（只读），
         //    另一个是「重拉待发布清单」。同名的话以后串一次就是——
         //    点「刷新清单」却去读了 git 状态，界面看起来正常，只是清单永远不变。
-        h(PanelBoundary, { label: '发布与推送' }, h(RepoPushCard, { st, onPublish, onRefreshList: onRefresh })),
+        h(PanelBoundary, { label: '发布与推送' }, h(RepoPushCard, { st, onPublish, onRefreshList: onRefresh, onPush, onPublishAndPush })),
         // 版本卡紧跟在「发布与推送」后面：老师刚推完，下一个问题就是
         // 「学生现在照哪条命令能拿到我这一版」。它是**独立一块**，
         // 数据也来自独立动作（version.info）—— 不许并进 repo.status，
@@ -2194,6 +2259,10 @@ window.__ModuleLoader__.load({
         // 不能让整页红屏，而「刚打开、数据还没到」正是最常见的 null 场景。
         repoStatus: null, repoInit: null,
         repoForm: { owner: '', name: '', token: '', description: '' },
+        // 一键推送（发布页 ③）：jobId / 进度 / 结果。
+        // 它们是三个不同的东西：「开始了没有」「跑到哪了」「成了没有」——
+        // 合成一个的话，老师分不清「点了没反应」和「跑了但失败了」。
+        pushJob: null, pushProgress: null, pushResult: null,
         // 版本卡（发布页）：version.info 的返回。
         // 初值 null = 还没读，卡上说的是「正在读版本信息…」而不是显示 undefined。
         versionInfo: null,
@@ -2678,8 +2747,72 @@ window.__ModuleLoader__.load({
           const r = await api('publish', { mode })
           set({ busy: false, publishResult: r, notice: r.ok ? ('发布工具执行成功（' + mode + '）') : '发布工具返回失败，看下面的输出' })
           if (r.ok && mode === 'publish') set({ staged: await api('staged', {}) })
-        } catch (err) { set({ busy: false, error: '发布失败：' + ((err && err.message) || String(err)) }) }
+          return r
+        } catch (err) { set({ busy: false, error: '发布失败：' + ((err && err.message) || String(err)) }); return null }
       }, [])
+
+      /**
+       * 一键推送：把公开仓工作区推上 GitHub（宿主的 repo.push + 轮询 repo.pushStatus）。
+       *
+       * 为什么轮询而不是等一个长请求：
+       *   70 MB 的仓要建上千个 blob，几分钟是常态。同步请求会让界面停在「处理中…」，
+       *   老师看不出它是在跑还是死了 —— 与 clone 进度条同一个理由。
+       *
+       * token 只从表单里取、只透传给这一次请求，**不回显、不落盘**（宿主侧也一样）。
+       */
+      const onPush = React.useCallback(async () => {
+        const f = (stRef.current && stRef.current.repoForm) || {}
+        const owner = String(f.owner || '').trim()
+        const name = String(f.name || '').trim()
+        const token = String(f.token || '').trim()
+        if (!owner) { set({ error: '先在上面填 owner（② 建仓卡里）—— 推送要知道往谁的仓里推' }); return null }
+        set({ busy: true, error: '', pushResult: null, pushProgress: null })
+        try {
+          const r = await api('repo.push', { owner, name, token, branch: 'main' })
+          if (!r.ok) {
+            set({ busy: false, pushResult: r, error: r.needToken ? '' : (r.error || '推送没有开始') })
+            return r
+          }
+          set({ pushJob: r.jobId, notice: r.note || '正在推送…' })
+          // 最多轮询 10 分钟（1200 × 500ms）：超大仓 + 慢网络时留足余量
+          for (let i = 0; i < 1200; i += 1) {
+            await new Promise((res) => setTimeout(res, 500))
+            let s = null
+            try { s = await api('repo.pushStatus', { jobId: r.jobId }) } catch (e) { continue }
+            if (!s || !s.ok) {
+              set({ busy: false, error: (s && s.error) || '读不到推送进度（宿主可能刚重启过）' })
+              return null
+            }
+            set({ pushProgress: s })
+            if (s.done) {
+              set({
+                busy: false, pushResult: s,
+                notice: s.error ? ('推送失败：' + s.error)
+                  : (s.unchanged ? '远端已经是最新的，没有需要推的内容'
+                    : ('已推送到 GitHub（' + (s.pushed != null ? s.pushed + ' 个文件' : '完成')
+                      + (s.pushed ? '，分 ' + (s.batches || 1) + ' 批' : '') + '）。学生下次拉取就能拿到。')),
+              })
+              return s
+            }
+          }
+          set({ busy: false, error: '推送超过 10 分钟还没完成。已推上去的部分会保留，稍后重试只会补差额。' })
+          return null
+        } catch (err) { set({ busy: false, error: '推送失败：' + ((err && err.message) || String(err)) }); return null }
+      }, [])
+
+      /**
+       * 「一键发布并推送」：老师只点一次。
+       *
+       * 必须**按顺序**做（发布没成功就不要推）：推送一个空目录上去，
+       * 学生的仓里会是空的，而他那边看起来一切正常 —— 最难发现的一种「发布成功」。
+       * 所以这里用 onPublish 的返回值判断，而不是看 state（React 的 set 是异步的，
+       * 刚 set 完立刻读 stRef 读到的是旧值 —— 那会让顺序判断失效）。
+       */
+      const onPublishAndPush = React.useCallback(async () => {
+        const r = await onPublish('publish')
+        if (!r || !r.ok) return
+        await onPush()
+      }, [onPublish, onPush])
 
       // ── 发布页：仓库状态（只读动作）──
       /**
@@ -3038,6 +3171,9 @@ window.__ModuleLoader__.load({
                 st, set,
                 onRefresh: async () => set({ staged: await api('staged', {}) }),
                 onPublish, onPlan,
+                // 一键推送 / 一键发布并推送（宿主 repo.push + 轮询 repo.pushStatus）。
+                // token 从 ② 卡的表单里取，只透传给这一次请求。
+                onPush, onPublishAndPush,
                 // 仓库那三块的两个动作：读状态（只读）、本机建仓（不推送）
                 onRepoStatus: loadRepo, onRepoInit,
                 // 版本卡的两个动作：读本机版本（不起子进程）、比对远端（联网，只有按钮会走）

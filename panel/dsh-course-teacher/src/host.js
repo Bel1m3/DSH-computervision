@@ -99,12 +99,31 @@ export async function apply(ctx) {
     // 「学生照这条命令会拿到哪一份」的结论规则（纯函数，构建门逐条测）。
     // ⚠️ 不许在动作体内现场拼这段判断：说错了不报错，只说错。
     versionVerdict,
+    // 「一键推送」：把公开仓工作区推上 GitHub（REST 建 blob/tree/commit/ref）。
+    // 为什么不是 git push：插件跑在沙箱里，git 的传输栈起不来（四之三十七）；
+    // 而且 token 只在这一次请求的内存里用 —— 落盘、进日志、进返回值都不行。
+    pushRepoToGitHub,
     // 起子进程并**收回输出**。必须用它，不能用带 encoding 的 spawnSync ——
     // 沙箱不给管道，那种写法一律 EPERM 且不抛异常（详见 core/src/run.js）。
     runCaptured, runOutput, runExitCode,
   } = C
 
   const TEACHER = safeId(process.env.CIP_TEACHER || process.env.USERNAME || 'teacher') || 'teacher'
+
+  /**
+   * 「一键推送」的后台任务表。
+   *
+   * 为什么必须是后台任务 + 轮询（而不是一个 await 到底的请求）：
+   *   一个 70 MB 的公开仓要建上千个 blob，几分钟是常态。同步动作会让 HTTP 请求
+   *   一直挂着，界面只能显示「处理中…」——看不出它是在跑还是死了（与 clone 进度条
+   *   同一个理由）。所以：立刻返回 jobId，界面每 500ms 读一次进度。
+   * ⚠️ 任务里**不能存 token**（老师填的凭据只进那一次调用的参数）。
+   */
+  const pushJobs = new Map()
+  function sweepPushJobs() {
+    const now = Date.now()
+    for (const [id, j] of pushJobs) if (now - j.at > 10 * 60 * 1000) pushJobs.delete(id)
+  }
 
   /**
    * 把老师收上来的「学生 GitHub 账号」折成**用户名**（login）。
@@ -178,7 +197,13 @@ export async function apply(ctx) {
     if (/could not resolve|unable to access|connection|timed out|reset|connect/i.test(text)) {
       return '连不上 GitHub（网络问题）—— 网络好了再点一次，已经拉下来的不会重来。'
     }
+    // ⚠️ 兜底也必须给**可行动**的建议，不能只把 git 原文丢出来：
+    //    git 的失败文本随版本/网络/沙箱状态而变（实测同一台机器有时是
+    //    `repository not found`、有时只有一行 `Cloning into ...` 就退出），
+    //    而「点出最常见的那个成因」是对老师最有价值的一句 —— 不赌文本形状。
     return '拉不下来：' + (text ? text.slice(-300) : '没有输出')
+      + '　（没认出具体成因；最常见的两种：① 学生还没接受 GitHub 邀请 —— 邀请要他在邮箱点 Accept 才生效；'
+      + '② 网络或凭据问题，网络好了再点一次）'
   }
 
   /**
@@ -497,6 +522,134 @@ export async function apply(ctx) {
           'git push',
         ],
         note: 'git 那三步要你自己执行 —— 提交与推送要用你的凭据，插件里不放任何人的密钥。',
+      }
+    },
+
+    /**
+     * ── 一键推送：把公开仓工作区推上 GitHub（走 REST，不 spawn git）────────
+     *
+     * 老师要的是「整个流程集成到插件上」——「发布」那一步已经能点，
+     * 剩下的就是最后这一跳：内容写进 public/ 之后，真正推上 GitHub。
+     *
+     * 为什么可以替老师推、而「发布并推送」以前只给命令：
+     *   凭据的来源不同。这里的 token 是老师**这一次在表单里填的**，
+     *   只在这一次请求的内存里用，不落盘、不进日志、不进返回值 ——
+     *   与「批量建学生提问仓」同一口径（那条已经把这件事做过一遍了）。
+     *
+     * 为什么是 REST 而不是 git push：插件跑在沙箱里，git 的传输栈起不来
+     *   （`couldn't create signal pipe`，四之三十七）。REST 建 blob/tree/commit/ref
+     *   这条路本项目实战过（四之四十、exchange-repo.mjs），且能逐文件验指纹。
+     *
+     * 返回 jobId（后台任务），界面用 repo.pushStatus 轮询进度 ——
+     * 一个 70MB 的仓要建上千个 blob，同步请求必然挂在转圈里。
+     */
+    async 'repo.push'(args) {
+      const input = args && typeof args === 'object' ? args : {}
+      const owner = oneLine(input.owner)
+      const branch = oneLine(input.branch) || 'main'
+      const message = oneLine(input.message)
+      const token = String(input.token === undefined || input.token === null ? '' : input.token).trim()
+      const fsMod = await import('node:fs')
+      const pathMod = await import('node:path')
+
+      if (!/^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/.test(owner)) {
+        return {
+          ok: false,
+          error: 'owner 要填 GitHub 上的用户名或组织名（只能是英文字母、数字、横线）。',
+        }
+      }
+      const course = core.info().course || {}
+      const name = repoSlug(oneLine(input.name) || course.code || course.title || '', 'course')
+      const pubAbs = core.sharedAbs(PUBLIC_REPO_REL)
+      // 没填 token：给一条**真的能照做**的手动路径（与建仓卡同一口径，
+      // 权限不够/不想填 token 时这是唯一出路，不能只回一句「请提供 token」）
+      if (!token) {
+        return {
+          ok: false,
+          needToken: true,
+          error: '推送要用你的 GitHub 凭据。这次没填 token —— 你可以按下面三条命令自己推，'
+            + '也可以在上面填 token 后点「推送到 GitHub」。',
+          manual: [
+            'cd "' + pubAbs + '"',
+            'git add -A && git commit -m "publish: ' + today() + '"',
+            'git push origin ' + branch,
+          ],
+        }
+      }
+      if (!fsMod.existsSync(pubAbs)) {
+        return { ok: false, error: '找不到公开仓工作区（' + PUBLIC_REPO_REL + '）。先点「发布」把内容写进去再推。' }
+      }
+
+      const jobId = 'push-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7)
+      const task = {
+        at: Date.now(), done: false, error: '',
+        progress: { phase: 'queued', done: 0, total: 0, bytes: 0, totalBytes: 0 },
+        result: null,
+      }
+      pushJobs.set(jobId, task)
+      sweepPushJobs()
+
+      // ⚠️ 不 await：立刻把 jobId 还给界面。任务里**没有 token 字段**。
+      ;(async () => {
+        try {
+          const r = await pushRepoToGitHub({
+            owner,
+            repo: name,
+            branch,
+            token,
+            dirAbs: pubAbs,
+            message: message || ('publish: ' + today()),
+            onProgress: (p) => { task.progress = Object.assign({}, p) },
+          })
+          task.result = r
+          if (!r.ok) task.error = r.error || '推送失败'
+        } catch (e) {
+          task.error = oneLine(e && e.message)
+        }
+        task.done = true
+        task.at = Date.now()
+      })()
+
+      return {
+        ok: true,
+        jobId,
+        target: owner + '/' + name,
+        note: '正在推送（逐文件验指纹；同一条连接累计太大时中间件会断，所以自动分批）。'
+          + '界面每 500ms 读一次进度，不用等在这里。',
+      }
+    },
+
+    /** 推送任务进度（界面轮询）。返回里不含 token —— 任务对象本身就没有它。 */
+    async 'repo.pushStatus'(args) {
+      const input = args && typeof args === 'object' ? args : {}
+      const jobId = oneLine(input.jobId)
+      sweepPushJobs()
+      const job = pushJobs.get(jobId)
+      if (!job) return { ok: false, error: '没有这个推送任务（可能已完成并清理，或宿主重启过）。' }
+      const p = job.progress || {}
+      const total = Number(p.total) || 0
+      const done = Number(p.done) || 0
+      // 百分比封顶 99：最后 1% 留给「ref 更新 + 复核」（否则进度条先到 100 再卡住，
+      // 看起来像死掉 —— 与 clone 进度条同一条理由）
+      const percent = job.done ? 100 : (total > 0 ? Math.min(99, Math.floor((done / total) * 100)) : 0)
+      return {
+        ok: true,
+        jobId,
+        done: job.done,
+        phase: p.phase || 'running',
+        doneCount: done,
+        total,
+        percent,
+        bytes: Number(p.bytes) || 0,
+        totalBytes: Number(p.totalBytes) || 0,
+        batch: p.batch || 0,
+        batches: p.batches || 0,
+        head: (job.result && job.result.head) || p.head || '',
+        pushed: job.result ? job.result.pushed : null,
+        deleted: job.result ? job.result.deleted : null,
+        unchanged: job.result ? job.result.unchanged === true : false,
+        error: job.error || (job.result && !job.result.ok ? (job.result.error || '推送失败') : ''),
+        note: job.result ? (job.result.note || '') : '',
       }
     },
 

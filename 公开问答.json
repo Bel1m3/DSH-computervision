@@ -1,7 +1,25 @@
 {
-  "generatedAt": "2026-11-28T10:00:25.471Z",
+  "generatedAt": "2026-11-28T11:40:29.937Z",
   "note": "本清单只含老师审核后公开的问题。学生私有的提问不在其中，也不会出现在这个仓库的任何地方。",
-  "count": 0,
+  "count": 1,
   "withTeacherAnswer": 0,
-  "items": []
+  "items": [
+    {
+      "path": "课程问题池/公共/2099-01-01-0001-端到端验证.md",
+      "id": "0001",
+      "title": "端到端验证：为什么负特征值意味着鞍点",
+      "summary": "验证问题池发布链路用的样张。",
+      "module": "模块一",
+      "lesson": "课时1",
+      "type": "概念问题",
+      "severity": "高",
+      "status": "已沉淀",
+      "created": "2099-01-01",
+      "updated": "2099-01-01",
+      "student": "S000",
+      "aiTurns": 1,
+      "teacherTurns": 0,
+      "hasTeacherAnswer": false
+    }
+  ]
 }
