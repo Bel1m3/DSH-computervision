@@ -643,7 +643,9 @@ export async function apply(ctx) {
         bytes: Number(p.bytes) || 0,
         totalBytes: Number(p.totalBytes) || 0,
         batch: p.batch || 0,
-        batches: p.batches || 0,
+        // 最终状态用 result.batches（progress 的 batches 只在 upload 阶段设置，
+        // done 之后不带 —— 界面「分 N 批」那句会读成 0，是个静默的错数字）
+        batches: (job.result && job.result.batches) || p.batches || 0,
         head: (job.result && job.result.head) || p.head || '',
         pushed: job.result ? job.result.pushed : null,
         deleted: job.result ? job.result.deleted : null,
@@ -803,6 +805,30 @@ export async function apply(ctx) {
       const pubAbs = core.sharedAbs(PUBLIC_REPO_REL)
       const publicRepo = readRepoState(pubAbs)
       const privateRepo = readRepoState(core.WORKSPACE)
+      /**
+       * 公开仓工作区里**真的有多少文件**（纯读盘，跳过 .git）。
+       *
+       * 为什么需要在状态里：发布页顶部的流水线要回答「内容发没发」，
+       * 而之前只能拿 `manifestReady`（清单生成过没有）做近似 —— 清单在、内容空
+       * 也会显示「已发布」，是个**看起来对的假绿**。文件数是可核对的判据。
+       * 1150 个文件的 readdir 是毫秒级，这个动作本来就在切页时调一次，不构成负担。
+       */
+      let publicFiles = 0
+      // ⚠️ 路径拼接必须用 import 出来的 pathMod：本文件顶部**没有** import path，
+      //    各动作都是自己 `await import('node:path')`。第一版直接写 path.join，
+      //    于是整个 repo.status 抛 ReferenceError → 返回 500 →
+      //    发布页所有字段（slug/公开仓/私有仓）全空，真机验收 6 条红。
+      const pathMod = await import('node:path')
+      const countFiles = (dir) => {
+        let entries = []
+        try { entries = fsMod.readdirSync(dir, { withFileTypes: true }) } catch (e) { return }
+        for (const e of entries) {
+          if (e.name === '.git') continue
+          if (e.isDirectory()) countFiles(pathMod.join(dir, e.name))
+          else publicFiles += 1
+        }
+      }
+      countFiles(pubAbs)
       // 表单填了就用表单的，没填就用仓库里已经连着的那个，再没有就用课程码折出来的 ——
       // 「看两条手动步骤」在老师还没建仓、表单还空着的时候也得有内容，否则那块是空的。
       const owner = oneLine(input.owner) || publicRepo.owner || ''
@@ -826,6 +852,9 @@ export async function apply(ctx) {
         slug, courseName: course.title || '', courseCode: course.code || '',
         // 发布清单：没有它发布工具会生成一份，但老师得先知道「现在还没有」
         manifestReady: fsMod.existsSync(core.sharedAbs(PUBLISH_MANIFEST_REL)),
+        // 公开仓工作区里真实有多少文件（跳过 .git）—— 流水线判「内容发没发」用得上，
+        // 比 manifestReady 精确（清单在、内容空也能被它区分出来）
+        publicFileCount: publicFiles,
         publicDir: PUBLIC_REPO_REL,
         manifestPath: PUBLISH_MANIFEST_REL,
         resolved: { owner, name, privateName, branch },
