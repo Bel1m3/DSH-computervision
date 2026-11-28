@@ -1,0 +1,25 @@
+{
+  "generatedAt": "2026-11-28T10:00:25.469Z",
+  "course": "计算机视觉（智能建造系专业课）",
+  "publishedLessons": 1,
+  "totalLessons": 8,
+  "note": "本清单只包含教师已发布的内容。未发布的课时在本文件中不存在。",
+  "chapters": [],
+  "modules": [
+    {
+      "name": "模块四",
+      "theme": "对象检测与图像分割",
+      "range": "课时 8",
+      "lessons": [
+        {
+          "no": 8,
+          "title": "对象检测与图像分割",
+          "planPath": "教案/模块四/课时8_对象检测与图像分割.md"
+        }
+      ]
+    }
+  ],
+  "code": [],
+  "faq": [],
+  "gradingDimensions": []
+}
